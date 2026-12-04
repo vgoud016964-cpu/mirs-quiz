@@ -104,16 +104,14 @@ button{display:inline-flex;align-items:center;justify-content:center}
 <div class="card">
 <h2><svg class="ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> 1. Assessment Repository</h2>
 <p>Import evaluation items from Excel, including embedded question images. Images are uploaded to ImageKit.</p>
-<label for="imageWorkerUrl" style="display:block;font-weight:600;margin:8px 0 4px">Image upload Worker URL</label>
-<input id="imageWorkerUrl" type="url" value="https://quizdesk-image-upload.vgoud016964.workers.dev/" placeholder="Cloudflare Worker URL" style="width:100%;padding:11px;border:1.5px solid var(--border-color);border-radius:10px;margin:6px 0 12px">
-<input id="questionsFile" type="file" accept=".xlsx,.xls,.csv">
+<input id="questionsFile" type="file" accept=".xlsx,.xls,.xlsm,.xlsb,.csv,.ods">
 <button id="questionsBtn">Upload Questions Matrix</button>
 <button id="clearQBtn" style="background:#dc2626;margin-top:8px">Remove All Questions</button>
 </div>
 <div class="card">
 <h2><svg class="ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 5.2a3.2 3.2 0 0 1 0 5.6M18 14.3c1.8.8 3 2.6 3 4.7"/></svg> 2. Participant Registry</h2>
 <p>Import candidate authentication credentials.</p>
-<input id="studentsFile" type="file" accept=".xlsx,.xls,.csv">
+<input id="studentsFile" type="file" accept=".xlsx,.xls,.xlsm,.xlsb,.csv,.ods">
 <button id="studentsBtn">Import Participant Credentials</button>
 <button id="clearPBtn" style="background:#dc2626;margin-top:8px">Remove All Participants</button>
 </div>
@@ -176,6 +174,7 @@ const db = getFirestore(fbApp);
 const auth = getAuth(fbApp);
 
 const $ = id => document.getElementById(id);
+const WORKER_URL = "https://quizdesk-image-upload.vgoud016964.workers.dev/";
 const msg = (t, bad = false) => { $('mainMsg').textContent = t; $('mainMsg').className = "status" + (bad ? " bad" : ""); };
 
 function readFile(file) {
@@ -202,43 +201,87 @@ return "";
 }
 
 async function readQuestionWorkbook(file) {
-if (!file) throw Error("Please select an Excel question file.");
-const workbook = new ExcelJS.Workbook();
-await workbook.xlsx.load(await file.arrayBuffer());
-const sheet = workbook.worksheets[0];
-if (!sheet) throw Error("The Excel file has no worksheet.");
-const headers = {};
-sheet.getRow(1).eachCell((cell,col) => headers[String(cell.text || cell.value || "").trim().toLowerCase().replace(/[ _-]/g,"")] = col);
-const findCol = (...names) => names.map(n=>headers[n.toLowerCase().replace(/[ _-]/g,"")]).find(Boolean);
-const qCol=findCol("Question"), aCol=findCol("OptionA"), bCol=findCol("OptionB"), cCol=findCol("OptionC"), dCol=findCol("OptionD"), correctCol=findCol("CorrectAnswer","Correct");
-if (!qCol || !aCol || !bCol || !cCol || !dCol || !correctCol) throw Error("Required headers: Question, Option A, Option B, Option C, Option D, Correct Answer.");
+if (!file) throw Error("Please select an Excel or CSV question file.");
+const buffer = await file.arrayBuffer();
+const parsed = XLSX.read(buffer, { type: "array", cellDates: true });
+const firstName = parsed.SheetNames && parsed.SheetNames[0];
+if (!firstName) throw Error("The file has no worksheet.");
+const sheet = parsed.Sheets[firstName];
+const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: false, blankrows: true });
+if (!matrix.length) throw Error("The first worksheet is empty.");
+const norm = value => String(value ?? "").trim().toLowerCase().replace(/[ _-]/g, "");
+const headers = new Map(matrix[0].map((value, index) => [norm(value), index]));
+const findCol = (...names) => names.map(name => headers.get(norm(name))).find(index => index !== undefined);
+const qCol = findCol("Question"), aCol = findCol("Option A"), bCol = findCol("Option B"), cCol = findCol("Option C"), dCol = findCol("Option D"), correctCol = findCol("Correct Answer", "Correct");
+if ([qCol,aCol,bCol,cCol,dCol,correctCol].some(index => index === undefined)) {
+  throw Error("Required headers: Question, Option A, Option B, Option C, Option D, Correct Answer.");
+}
+
+// ExcelJS is used only for embedded images. The SheetJS import above supports
+// .xlsx, .xls, .xlsm, .xlsb, .csv and .ods even if image extraction is unavailable.
 const imagesByRow = new Map();
-for (const item of sheet.getImages()) {
-const row=Math.floor(item.range.tl.nativeRow)+1;
-const image=workbook.getImage(item.imageId);
-if (!image || !image.buffer) continue;
-const ext=String(image.extension||"png").toLowerCase();
-const mime=(ext==="jpg"||ext==="jpeg")?"image/jpeg":"image/"+ext;
-const bytes=image.buffer instanceof Uint8Array?image.buffer:new Uint8Array(image.buffer);
-let binary="";
-for(let i=0;i<bytes.length;i++) binary+=String.fromCharCode(bytes[i]);
-imagesByRow.set(row,"data:"+mime+";base64,"+btoa(binary));
+const ext = (file.name.split(".").pop() || "").toLowerCase();
+let imageWarning = "";
+if ((ext === "xlsx" || ext === "xlsm") && window.ExcelJS) {
+  try {
+    const imageBook = new ExcelJS.Workbook();
+    await imageBook.xlsx.load(buffer);
+    const imageSheet = imageBook.worksheets[0];
+    if (imageSheet && typeof imageSheet.getImages === "function") {
+      const imageItems = imageSheet.getImages() || [];
+      for (const item of imageItems) {
+        const nativeRow = item && item.range && item.range.tl && item.range.tl.nativeRow;
+        if (!Number.isFinite(nativeRow)) continue;
+        const image = imageBook.getImage(item.imageId);
+        if (!image || !image.buffer) continue;
+        let bytes;
+        if (image.buffer instanceof Uint8Array) bytes = image.buffer;
+        else if (image.buffer instanceof ArrayBuffer) bytes = new Uint8Array(image.buffer);
+        else if (ArrayBuffer.isView(image.buffer)) bytes = new Uint8Array(image.buffer.buffer, image.buffer.byteOffset, image.buffer.byteLength);
+        else continue;
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        const extension = String(image.extension || "png").toLowerCase();
+        const mime = extension === "jpg" || extension === "jpeg" ? "image/jpeg" : "image/" + extension;
+        imagesByRow.set(Math.floor(nativeRow) + 1, "data:" + mime + ";base64," + btoa(binary));
+      }
+    }
+  } catch (imageError) {
+    console.warn("Embedded image extraction was skipped:", imageError);
+    imageWarning = " Embedded images could not be extracted from this workbook; the questions will still import.";
+  }
+} else if (ext !== "xlsx" && ext !== "xlsm") {
+  imageWarning = " This file type imports questions and options; embedded images are supported only in .xlsx/.xlsm files.";
 }
-const rows=[];
-for(let r=2;r<=sheet.rowCount;r++){
-const row=sheet.getRow(r), question=String(row.getCell(qCol).text||row.getCell(qCol).value||"").trim();
-if(!question) continue;
-rows.push({question,options:[aCol,bCol,cCol,dCol].map(c=>String(row.getCell(c).text||row.getCell(c).value||"").trim()),correct:String(row.getCell(correctCol).text||row.getCell(correctCol).value||"").trim().toUpperCase(),imageData:imagesByRow.get(r)||""});
+
+const rows = [];
+for (let i = 1; i < matrix.length; i++) {
+  const row = matrix[i] || [];
+  const question = String(row[qCol] ?? "").trim();
+  if (!question) continue;
+  rows.push({
+    question,
+    options: [aCol,bCol,cCol,dCol].map(col => String(row[col] ?? "").trim()),
+    correct: String(row[correctCol] ?? "").trim().toUpperCase(),
+    imageData: imagesByRow.get(i + 1) || ""
+  });
 }
+rows.imageWarning = imageWarning;
 return rows;
 }
-async function uploadQuestionImage(dataUrl,fileName){
-const workerUrl=$("imageWorkerUrl").value.trim();
-if(!workerUrl) throw Error("Enter your Cloudflare Worker URL before importing questions with images.");
-const response=await fetch(workerUrl.replace(/\/$/,""),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({dataUrl,fileName})});
-const result=await response.json().catch(()=>({}));
-if(!response.ok||!result.url) throw Error(result.error||"Image upload failed.");
-return result.url;
+
+async function uploadQuestionImage(dataUrl, fileName) {
+  const response = await fetch(WORKER_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dataUrl, fileName })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !result.url) throw Error(result.error || "Image upload failed.");
+  return result.url;
 }
 
 async function clearAttempts() {
@@ -253,13 +296,16 @@ await batch.commit();
 
 async function replaceCollection(name, items) {
 const old = await getDocs(collection(db, name));
-const ops = [];
-old.forEach(d => ops.push({ type: 'del', ref: d.ref }));
-items.forEach(it => ops.push({ type: 'set', ref: doc(db, name, it.id), data: it.data }));
-for (let i = 0; i < ops.length; i += 400) {
-const batch = writeBatch(db);
-ops.slice(i, i + 400).forEach(o => o.type === 'del' ? batch.delete(o.ref) : batch.set(o.ref, o.data));
-await batch.commit();
+const oldRefs = old.docs.map(d => d.ref);
+for (let i = 0; i < oldRefs.length; i += 400) {
+  const batch = writeBatch(db);
+  oldRefs.slice(i, i + 400).forEach(ref => batch.delete(ref));
+  await batch.commit();
+}
+for (let i = 0; i < items.length; i += 400) {
+  const batch = writeBatch(db);
+  items.slice(i, i + 400).forEach(item => batch.set(doc(db, name, item.id), item.data));
+  await batch.commit();
 }
 }
 
@@ -276,7 +322,7 @@ questions.push({id:String(i).padStart(4,'0'),data:{question:r.question,options:r
 }
 await replaceCollection('questions',questions);
 await clearAttempts();
-msg("Success: "+questions.length+" questions imported; "+questions.filter(q=>q.data.imageUrl).length+" images uploaded.");
+msg("Success: "+questions.length+" questions imported; "+questions.filter(q=>q.data.imageUrl).length+" images uploaded."+(rows.imageWarning||""), !!rows.imageWarning);
 refresh();
 }catch(e){msg(e.message||String(e),true);}
 };
@@ -439,7 +485,7 @@ msg(e.message, true);
 $('printBtn').onclick = () => {
 const rows = [...$('resultsBody').querySelectorAll('tr')].filter(tr => tr.children.length === 4);
 if (!rows.length) { msg("There are no results to print.", true); return; }
-const esc = t => String(t).replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>');
+const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const sel = $('viewSel');
 const label = sel.options[sel.selectedIndex].textContent;
 const body = rows.map(tr => '<tr>' + [...tr.children].map(td => '<td>' + esc(td.textContent) + '</td>').join('') + '</tr>').join('');
