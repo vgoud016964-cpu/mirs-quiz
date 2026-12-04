@@ -235,7 +235,7 @@ return rows;
 async function uploadQuestionImage(dataUrl,fileName){
 const workerUrl=$("imageWorkerUrl").value.trim();
 if(!workerUrl) throw Error("Enter your Cloudflare Worker URL before importing questions with images.");
-const response=await fetch(workerUrl.replace(/\\/$/,""),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({dataUrl,fileName})});
+const response=await fetch(workerUrl.replace(/\/$/,""),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({dataUrl,fileName})});
 const result=await response.json().catch(()=>({}));
 if(!response.ok||!result.url) throw Error(result.error||"Image upload failed.");
 return result.url;
