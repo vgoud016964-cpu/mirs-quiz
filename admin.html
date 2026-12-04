@@ -118,6 +118,17 @@ button{display:inline-flex;align-items:center;justify-content:center}
 </div>
 
 <div class="card">
+<h2>Saved Question Bank</h2>
+<p id="questionUploadInfo">Loading saved questions from Firebase...</p>
+<div class="scroll">
+<table>
+<thead><tr><th>#</th><th>Saved Question</th><th>Image</th></tr></thead>
+<tbody id="savedQuestionsBody"><tr><td colspan="3" style="text-align:center;color:var(--text-muted);">Loading...</td></tr></tbody>
+</table>
+</div>
+</div>
+
+<div class="card">
 <h2><svg class="ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg> 3. Temporal Constraints</h2>
 <p>Configure time allowed per question (leave zero for no time limit).</p>
 <div class="timer-row">
@@ -321,9 +332,10 @@ if(r.imageData){msg("Uploading image "+(i+1)+" of "+rows.length+"...");imageUrl=
 questions.push({id:String(i).padStart(4,'0'),data:{question:r.question,options:r.options,correct:r.correct,order:i,...(imageUrl?{imageUrl}:{})}});
 }
 await replaceCollection('questions',questions);
+await setDoc(doc(db, 'settings', 'questionUpload'), { fileName: $('questionsFile').files[0].name, questionCount: questions.length, uploadedAt: new Date().toISOString() });
 await clearAttempts();
 msg("Success: "+questions.length+" questions imported; "+questions.filter(q=>q.data.imageUrl).length+" images uploaded."+(rows.imageWarning||""), !!rows.imageWarning);
-refresh();
+await refresh();
 }catch(e){msg(e.message||String(e),true);}
 };
 
@@ -377,12 +389,13 @@ lastStatus = key;
 
 async function refresh() {
 try {
-const [qSnap, pSnap, rSnap, tSnap, aSnap] = await Promise.all([
+const [qSnap, pSnap, rSnap, tSnap, aSnap, uploadSnap] = await Promise.all([
 getDocs(collection(db, 'questions')),
 getDocs(collection(db, 'participants')),
 getDocs(collection(db, 'results')),
 getDoc(doc(db, 'settings', 'timer')),
-getDocs(collection(db, 'archives'))
+getDocs(collection(db, 'archives')),
+getDoc(doc(db, 'settings', 'questionUpload'))
 ]);
 const results = rSnap.docs.map(d => d.data())
 .sort((a, b) => String(b.finishedAt || '').localeCompare(String(a.finishedAt || '')));
@@ -391,6 +404,30 @@ await syncStatus(qSnap.size, pSnap.size);
 
 $('qCount').textContent = qSnap.size;
 $('sCount').textContent = pSnap.size;
+const uploadInfo = $('questionUploadInfo');
+const uploadMeta = uploadSnap.exists() ? uploadSnap.data() : null;
+if (uploadInfo) {
+  if (uploadMeta && uploadMeta.fileName) {
+    const when = uploadMeta.uploadedAt ? new Date(uploadMeta.uploadedAt).toLocaleString() : 'time unavailable';
+    uploadInfo.textContent = 'Last uploaded file: ' + uploadMeta.fileName + ' | Uploaded: ' + when + ' | Saved questions: ' + qSnap.size;
+  } else {
+    uploadInfo.textContent = qSnap.size ? 'Saved questions are loaded from Firebase. Previous upload filename was not recorded.' : 'No questions are currently saved in Firebase.';
+  }
+}
+const savedBody = $('savedQuestionsBody');
+if (savedBody) {
+  savedBody.replaceChildren();
+  const saved = qSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (Number(a.order ?? 0) - Number(b.order ?? 0)) || a.id.localeCompare(b.id));
+  saved.forEach((q, index) => {
+    const tr = document.createElement('tr');
+    const number = document.createElement('td'); number.textContent = String(index + 1); tr.append(number);
+    const question = document.createElement('td'); question.textContent = q.question || '(Question text missing)'; tr.append(question);
+    const image = document.createElement('td'); image.textContent = q.imageUrl ? 'Image saved' : 'No image'; tr.append(image);
+    savedBody.append(tr);
+  });
+  if (!saved.length) savedBody.innerHTML = "<tr><td colspan='3' style='text-align:center;color:var(--text-muted);'>No saved questions found.</td></tr>";
+}
 
 if (totalSeconds > 0) {
 const m = Math.floor(totalSeconds / 60);
