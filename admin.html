@@ -9,6 +9,7 @@
 <title>QuizDesk • Admin Portal</title>
 <meta name="robots" content="index, follow">
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
 <style>
 :root{
 --navy:#0b1220; --navy2:#16213a; --accent:#2563eb; --accent2:#4f46e5; --accent-hover:#1d4ed8;
@@ -102,7 +103,9 @@ button{display:inline-flex;align-items:center;justify-content:center}
 <div class="grid">
 <div class="card">
 <h2><svg class="ico" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg> 1. Assessment Repository</h2>
-<p>Import evaluation items via standardized matrix.</p>
+<p>Import evaluation items from Excel, including embedded question images. Images are uploaded to ImageKit.</p>
+<label for="imageWorkerUrl" style="display:block;font-weight:600;margin:8px 0 4px">Image upload Worker URL</label>
+<input id="imageWorkerUrl" type="url" value="https://quizdesk-image-upload.vgoud016964.workers.dev/" placeholder="Cloudflare Worker URL" style="width:100%;padding:11px;border:1.5px solid var(--border-color);border-radius:10px;margin:6px 0 12px">
 <input id="questionsFile" type="file" accept=".xlsx,.xls,.csv">
 <button id="questionsBtn">Upload Questions Matrix</button>
 <button id="clearQBtn" style="background:#dc2626;margin-top:8px">Remove All Questions</button>
@@ -198,6 +201,46 @@ if (k !== undefined) return row[k];
 return "";
 }
 
+async function readQuestionWorkbook(file) {
+if (!file) throw Error("Please select an Excel question file.");
+const workbook = new ExcelJS.Workbook();
+await workbook.xlsx.load(await file.arrayBuffer());
+const sheet = workbook.worksheets[0];
+if (!sheet) throw Error("The Excel file has no worksheet.");
+const headers = {};
+sheet.getRow(1).eachCell((cell,col) => headers[String(cell.text || cell.value || "").trim().toLowerCase().replace(/[ _-]/g,"")] = col);
+const findCol = (...names) => names.map(n=>headers[n.toLowerCase().replace(/[ _-]/g,"")]).find(Boolean);
+const qCol=findCol("Question"), aCol=findCol("OptionA"), bCol=findCol("OptionB"), cCol=findCol("OptionC"), dCol=findCol("OptionD"), correctCol=findCol("CorrectAnswer","Correct");
+if (!qCol || !aCol || !bCol || !cCol || !dCol || !correctCol) throw Error("Required headers: Question, Option A, Option B, Option C, Option D, Correct Answer.");
+const imagesByRow = new Map();
+for (const item of sheet.getImages()) {
+const row=Math.floor(item.range.tl.nativeRow)+1;
+const image=workbook.getImage(item.imageId);
+if (!image || !image.buffer) continue;
+const ext=String(image.extension||"png").toLowerCase();
+const mime=(ext==="jpg"||ext==="jpeg")?"image/jpeg":"image/"+ext;
+const bytes=image.buffer instanceof Uint8Array?image.buffer:new Uint8Array(image.buffer);
+let binary="";
+for(let i=0;i<bytes.length;i++) binary+=String.fromCharCode(bytes[i]);
+imagesByRow.set(row,"data:"+mime+";base64,"+btoa(binary));
+}
+const rows=[];
+for(let r=2;r<=sheet.rowCount;r++){
+const row=sheet.getRow(r), question=String(row.getCell(qCol).text||row.getCell(qCol).value||"").trim();
+if(!question) continue;
+rows.push({question,options:[aCol,bCol,cCol,dCol].map(c=>String(row.getCell(c).text||row.getCell(c).value||"").trim()),correct:String(row.getCell(correctCol).text||row.getCell(correctCol).value||"").trim().toUpperCase(),imageData:imagesByRow.get(r)||""});
+}
+return rows;
+}
+async function uploadQuestionImage(dataUrl,fileName){
+const workerUrl=$("imageWorkerUrl").value.trim();
+if(!workerUrl) throw Error("Enter your Cloudflare Worker URL before importing questions with images.");
+const response=await fetch(workerUrl.replace(/\\/$/,""),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({dataUrl,fileName})});
+const result=await response.json().catch(()=>({}));
+if(!response.ok||!result.url) throw Error(result.error||"Image upload failed.");
+return result.url;
+}
+
 async function clearAttempts() {
 const snap = await getDocs(collection(db, 'attempts'));
 const refs = snap.docs.map(d => d.ref);
@@ -222,24 +265,20 @@ await batch.commit();
 
 $('questionsBtn').onclick = async () => {
 try {
-msg("Uploading questions...");
-const rows = await readFile($('questionsFile').files[0]);
-const questions = rows.map(r => ({
-question: String(val(r, "Question", "question_text")).trim(),
-options: ["OptionA", "OptionB", "OptionC", "OptionD"].map(n => String(val(r, n, n.toLowerCase())).trim()),
-correct: String(val(r, "CorrectAnswer", "correct_answer", "Correct")).trim().toUpperCase()
-})).filter(q => q.question);
-
-await replaceCollection('questions', questions.map((q, i) => ({
-id: String(i).padStart(4, '0'),
-data: { ...q, order: i }
-})));
-await clearAttempts();
-msg("Success: Successfully indexed " + questions.length + " assessment items.");
-refresh();
-} catch (e) {
-msg(e.message, true);
+msg("Reading Excel questions and extracting embedded images...");
+const rows=await readQuestionWorkbook($('questionsFile').files[0]);
+if(!rows.length) throw Error("No questions found in the first worksheet.");
+const questions=[];
+for(let i=0;i<rows.length;i++){
+const r=rows[i]; let imageUrl="";
+if(r.imageData){msg("Uploading image "+(i+1)+" of "+rows.length+"...");imageUrl=await uploadQuestionImage(r.imageData,"quiz-question-"+(i+1));}
+questions.push({id:String(i).padStart(4,'0'),data:{question:r.question,options:r.options,correct:r.correct,order:i,...(imageUrl?{imageUrl}:{})}});
 }
+await replaceCollection('questions',questions);
+await clearAttempts();
+msg("Success: "+questions.length+" questions imported; "+questions.filter(q=>q.data.imageUrl).length+" images uploaded.");
+refresh();
+}catch(e){msg(e.message||String(e),true);}
 };
 
 $('studentsBtn').onclick = async () => {
@@ -454,7 +493,7 @@ sel.value = 'current';
 msg("Archived results removed.");
 refresh();
 } catch (e) {
-msg("Remove failed: " + e.message, title);
+msg("Remove failed: " + e.message, true);
 }
 };
 
