@@ -64,6 +64,7 @@ body:not(.login-bg) #bgVideo{display:none}
 .progress{height:10px;background:#e0e7ff;border-radius:999px;overflow:hidden;margin:20px 0 24px}
 .progress span{display:block;height:100%;background:linear-gradient(90deg,#4f46e5,#ec4899,#14b8a6);transition:width .2s}
 .question{font-size:clamp(22px,4vw,30px);font-weight:950;line-height:1.35;color:#1e1b4b;margin:0 0 22px}
+.question-image{display:block;max-width:100%;max-height:360px;object-fit:contain;margin:0 auto 20px;border-radius:14px;border:1px solid #dbeafe;background:#fff;padding:6px}
 .answers{display:grid;gap:12px}
 .answer{display:flex;align-items:center;gap:13px;text-align:left;padding:14px;border:2px solid #dbeafe;border-radius:16px;background:linear-gradient(110deg,#f8faff,#f5f3ff);font-size:16px;color:#243052;font-weight:850;cursor:pointer}
 .answer:nth-child(2){background:linear-gradient(110deg,#fff7ed,#fdf2f8);border-color:#fbcfe8}
@@ -318,6 +319,17 @@ function render() {
   counter.textContent = 'Question ' + (index + 1) + ' of ' + questions.length;
   bar.style.width = (index / questions.length * 100) + '%';
   question.textContent = q.question;
+  const previousImage = document.getElementById('questionImage');
+  if (previousImage) previousImage.remove();
+  if (q.imageUrl) {
+    const image = document.createElement('img');
+    image.id = 'questionImage';
+    image.className = 'question-image';
+    image.src = q.imageUrl;
+    image.alt = 'Question illustration';
+    image.loading = 'lazy';
+    question.insertAdjacentElement('afterend', image);
+  }
   answers.innerHTML = '';
   
   q.options.forEach((text, i) => {
